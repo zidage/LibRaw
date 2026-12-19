@@ -2,7 +2,8 @@
  * File: ljpeg_parallel.cpp
  * Copyright (C) 2026 Yurun Zi
  *
-   Parallel decoders for lossless JPEG DNG data (single-scan strips, tiles)
+   Parallel decoders for lossless JPEG data: DNG single-scan strips, DNG
+   tiles, and Sony lossless compressed ARW tiles
 
 LibRaw is free software; you can redistribute it and/or modify
 it under the terms of the one of two licenses as you choose:
@@ -37,10 +38,12 @@ it under the terms of the one of two licenses as you choose:
 //      (a short serial pass); every other sample depends only on its left
 //      neighbour in the same row, so rows finish in parallel.
 //
-// Tiled files take a simpler route (decode_tiles() below): every tile is its
-// own JPEG stream, so tiles are just spread over the threads.
+// Tiled files (DNG, Sony lossless ARW) take a simpler route (decode_tiles()
+// below): every tile is its own JPEG stream, so tiles are just spread over
+// the threads.
 //
-// Both results match lossless_dng_load_raw() bit for bit. A fast path only
+// All results match the serial decoder (lossless_dng_load_raw(),
+// sony_ljpeg_load_raw()) bit for bit. A fast path only
 // takes layouts it fully handles, and reports failure (the caller then runs
 // the serial decoder) whenever the data looks corrupt or never resyncs.
 
@@ -381,11 +384,17 @@ bool decode(const Params &p)
 
 
 // ---------------------------------------------------------------------------
-// Tiled DNGs (Adobe DNG Converter and many in-camera DNGs) store the sensor as
-// hundreds of independent lossless JPEG tiles, which lossless_dng_load_raw()
-// decodes one after another. Each tile is a complete JPEG stream, so tiles
-// decode in parallel without any resynchronisation. Every tile repeats what
-// ljpeg_start() / ljpeg_row_unrolled() / adobe_copy_pixel() would do for it.
+// Tiled lossless JPEG files store the sensor as hundreds of independent
+// lossless JPEG tiles, which the serial decoders read one after another. Each
+// tile is a complete JPEG stream, so tiles decode in parallel without any
+// resynchronisation. Two layouts use this:
+//
+// - Tiled DNGs (Adobe DNG Converter and many in-camera DNGs): every tile
+//   repeats what ljpeg_start() / ljpeg_row_unrolled() / adobe_copy_pixel()
+//   do for it in lossless_dng_load_raw().
+// - Sony lossless compressed ARWs (sony_ljpeg_load_raw()): every JPEG sample
+//   has 4 components, the 4 pixels of one 2x2 CFA block, so one JPEG row
+//   fills two raw rows.
 
 struct TileLayout
 {
@@ -394,6 +403,8 @@ struct TileLayout
   bool samples_per_pixel_are_clrs = false; // filters || colors == 1: jwide *= clrs
   int samples = 1;                        // tiff_samples
   bool short_diff16 = true;               // SSSS 16 = -32768 (all but DNG 1.0)
+  bool dng = true;                        // false: dng_version == 0
+  bool sony_2x2 = false;                  // sony_ljpeg_load_raw() output mapping
   const uint16_t *tone_curve = nullptr;   // nullptr when identity
   uint16_t *cfa_out = nullptr;            // raw_image (samples == 1)
   uint16_t (*image4)[4] = nullptr;        // otherwise: interleaved 4-channel image
@@ -486,10 +497,10 @@ struct TileHeader
   size_t scan_offset = 0;
 };
 
-// The subset of ljpeg_start() a lossless DNG tile may use: SOF3 without
+// The subset of ljpeg_start() a lossless tile may use: SOF3 without
 // subsampling, DHT, SOS, DQT (ignored). Anything else is left to the serial
 // decoder, including restart markers.
-bool parse_tile_header(const uint8_t *d, size_t n, HuffTable *tables,
+bool parse_tile_header(const uint8_t *d, size_t n, bool dng, HuffTable *tables,
                        TileHeader &h)
 {
   if (n < 2 || d[1] != 0xd8)
@@ -512,6 +523,10 @@ bool parse_tile_header(const uint8_t *d, size_t n, HuffTable *tables,
     case 0xffc3:
       if (len < 8 || (((s[7] >> 4) * (s[7] & 15) - 1) & 3))
         return false; // sraw (subsampled) layouts stay serial
+      // ljpeg_start() skips one more byte after a 9-byte SOF of a non-DNG
+      // file; that shifted header stays serial.
+      if (len == 9 && !dng)
+        return false;
       h.bits = s[0];
       h.high = (s[1] << 8) | s[2];
       h.wide = (s[3] << 8) | s[4];
@@ -572,21 +587,23 @@ bool parse_tile_header(const uint8_t *d, size_t n, HuffTable *tables,
   return true;
 }
 
+// Copies s without byte stuffing up to the first marker; returns the length.
 size_t unstuff_serial(const uint8_t *s, size_t n, uint8_t *dst)
 {
   uint8_t *o = dst;
-  for (size_t k = 0; k < n; k++)
+  size_t k = 0;
+  while (k < n)
   {
-    const uint8_t c = s[k];
-    if (c == 0xff)
-    {
-      if (k + 1 >= n || s[k + 1] != 0)
-        break; // marker
-      *o++ = 0xff;
-      k++;
-      continue;
-    }
-    *o++ = c;
+    // 0xFF is rare in entropy-coded data: copy the runs between them whole.
+    const void *ff = memchr(s + k, 0xff, n - k);
+    const size_t run = (ff ? size_t(static_cast<const uint8_t *>(ff) - s) : n) - k;
+    memcpy(o, s + k, run);
+    o += run;
+    k += run;
+    if (k + 1 >= n || s[k + 1] != 0)
+      break; // end of data, or a marker
+    *o++ = 0xff;
+    k += 2;
   }
   return size_t(o - dst);
 }
@@ -601,13 +618,28 @@ struct TileScratch
 bool decode_tile(const TileLayout &L, const TileSpan &span, TileScratch &w)
 {
   TileHeader h;
-  if (!parse_tile_header(span.data, span.bytes, w.tables, h))
+  if (!parse_tile_header(span.data, span.bytes, L.dng, w.tables, h))
     return false;
   const unsigned clrs = unsigned(h.clrs), wide = unsigned(h.wide);
   const unsigned jwide = L.samples_per_pixel_are_clrs ? wide * clrs : wide;
-  if (jwide != L.tile_w || unsigned(h.high) > L.tile_h ||
-      wide * clrs != jwide * unsigned(L.samples))
+  unsigned rows = unsigned(h.high); // JPEG rows the serial decoder reads
+  if (L.sony_2x2)
+  {
+    // A tile larger than its grid cell would overlap the next tile, and the
+    // serial order would decide which one wins: keep that serial.
+    if (clrs != 4 || 2 * wide > L.tile_w || 2 * rows > L.tile_h)
+      return false;
+    // sony_ljpeg_load_raw() reads JPEG rows only while both raw rows of the
+    // pair are inside the image (trow + row < raw_height - 1).
+    rows = span.row0 < L.image_height
+               ? (std::min)(rows, (L.image_height - span.row0) / 2)
+               : 0;
+  }
+  else if (jwide != L.tile_w || rows > L.tile_h ||
+           wide * clrs != jwide * unsigned(L.samples))
     return false;
+  if (!rows)
+    return true; // the serial decoder reads this tile's header only
 
   const size_t scan_bytes = span.bytes - h.scan_offset;
   w.bits.resize(scan_bytes + kScanPadding);
@@ -623,66 +655,113 @@ bool decode_tile(const TileLayout &L, const TileSpan &span, TileScratch &w)
     vpred[c] = 1 << (h.bits - 1);
   uint64_t pos = 0;
   unsigned seen = 0;
-  for (unsigned jrow = 0; jrow < unsigned(h.high); jrow++)
+
+  // ljpeg_diff(): one Huffman code (SSSS), then SSSS extra bits. The extra
+  // bits are read without branches on SSSS, whose value is hard to predict.
+  const bool short_diff16 = L.short_diff16;
+  auto read_diff = [&](unsigned c, int &diff) -> bool {
+    const uint64_t win = window(ub, pos);
+    int ssss;
+    const int len = huff_decode(*h.huff[c], win, ssss);
+    if (!len || ssss > 16)
+      return false;
+    pos += len;
+    if (ssss == 16 && short_diff16)
+      diff = -32768;
+    else
+    {
+      // (x >> 1) >> (63 - ssss) is x >> (64 - ssss), and 0 for SSSS 0.
+      const int v = int(((win << len) >> 1) >> (63 - ssss));
+      const int half = (1 << ssss) >> 1;
+      diff = v - (v < half ? (1 << ssss) - 1 : 0);
+      pos += unsigned(ssss);
+    }
+    return pos <= scan_bits;
+  };
+
+  for (unsigned jrow = 0; jrow < rows; jrow++)
   {
     uint16_t *cur = w.rows.data() + size_t(row_samples) * (jrow & 1);
     const uint16_t *up = w.rows.data() + size_t(row_samples) * ((jrow + 1) & 1);
-    for (unsigned x = 0; x < row_samples; x++)
+    // The first sample of each component predicts from the one above.
+    for (unsigned c = 0; c < clrs; c++)
     {
-      const unsigned c = x % clrs;
-      const uint64_t win = window(ub, pos);
-      int ssss;
-      const int len = huff_decode(*h.huff[c], win, ssss);
-      if (!len || ssss > 16)
+      int diff;
+      if (!read_diff(c, diff))
         return false;
-      int diff = 0;
-      pos += len;
-      if (ssss == 16 && L.short_diff16)
-        diff = -32768;
-      else if (ssss)
+      const int pred = (vpred[c] += diff) - diff;
+      cur[c] = uint16_t(pred + diff);
+      seen |= cur[c];
+    }
+    if (!jrow || h.psv == 1)
+    {
+      // Left neighbour only: the first row, and predictor 1 (the usual one).
+      for (unsigned x = clrs, c = 0; x < row_samples; x++, c = c + 1 == clrs ? 0 : c + 1)
       {
-        diff = int((win << len) >> (64 - ssss));
-        if (!(diff >> (ssss - 1)))
-          diff -= (1 << ssss) - 1;
-        pos += ssss;
+        int diff;
+        if (!read_diff(c, diff))
+          return false;
+        cur[x] = uint16_t(cur[x - clrs] + diff);
+        seen |= cur[x];
       }
-      if (pos > scan_bits)
-        return false;
-      int pred;
-      if (x < clrs)
-        pred = (vpred[c] += diff) - diff;
-      else
+    }
+    else
+    {
+      for (unsigned x = clrs, c = 0; x < row_samples; x++, c = c + 1 == clrs ? 0 : c + 1)
       {
-        pred = cur[x - clrs];
-        if (jrow)
-          switch (h.psv)
-          {
-          case 1:
-            break;
-          case 2:
-            pred = up[x];
-            break;
-          case 3:
-            pred = up[x - clrs];
-            break;
-          case 4:
-            pred = pred + up[x] - up[x - clrs];
-            break;
-          case 5:
-            pred = pred + ((up[x] - up[x - clrs]) >> 1);
-            break;
-          case 6:
-            pred = up[x] + ((pred - up[x - clrs]) >> 1);
-            break;
-          case 7:
-            pred = (pred + up[x]) >> 1;
-            break;
-          default:
-            pred = 0;
-          }
+        int diff;
+        if (!read_diff(c, diff))
+          return false;
+        int pred = cur[x - clrs];
+        switch (h.psv)
+        {
+        case 2:
+          pred = up[x];
+          break;
+        case 3:
+          pred = up[x - clrs];
+          break;
+        case 4:
+          pred = pred + up[x] - up[x - clrs];
+          break;
+        case 5:
+          pred = pred + ((up[x] - up[x - clrs]) >> 1);
+          break;
+        case 6:
+          pred = up[x] + ((pred - up[x - clrs]) >> 1);
+          break;
+        case 7:
+          pred = (pred + up[x]) >> 1;
+          break;
+        default:
+          pred = 0;
+        }
+        cur[x] = uint16_t(pred + diff);
+        seen |= cur[x];
       }
-      cur[x] = uint16_t(pred + diff);
-      seen |= cur[x];
+    }
+
+    if (L.sony_2x2)
+    {
+      // sony_ljpeg_load_raw(): sample jcol holds the 2x2 block at raw column
+      // col0 + 2 * jcol of raw rows row0 + 2 * jrow and the one below. Only
+      // blocks that lie fully inside the image are written
+      // (tcol + col < raw_width - 1); rows was limited the same way above.
+      const unsigned row = span.row0 + 2 * jrow;
+      const unsigned blocks = span.col0 < L.image_width
+                                  ? (std::min)(wide, (L.image_width - span.col0) / 2)
+                                  : 0;
+      uint16_t *r0 = L.cfa_out + size_t(row) * L.image_width + span.col0;
+      uint16_t *r1 = r0 + L.image_width;
+      const uint16_t *rp = cur;
+      for (unsigned b = 0; b < blocks; b++, rp += 4)
+      {
+        r0[2 * b] = rp[0];
+        r0[2 * b + 1] = rp[1];
+        r1[2 * b] = rp[2];
+        r1[2 * b + 1] = rp[3];
+      }
+      continue;
     }
 
     // adobe_copy_pixel(): one JPEG row is one tile row because jwide equals
@@ -731,7 +810,7 @@ bool decode_tiles(const TileLayout &L, const TileSpan *tiles, int count)
     {
     }
 #ifdef LIBRAW_USE_OPENMP
-#pragma omp for schedule(dynamic, 4)
+#pragma omp for schedule(dynamic, 1)
 #endif
     for (int t = 0; t < count; t++)
     {
@@ -825,14 +904,29 @@ int LibRaw::lossless_dng_single_scan_load_raw(struct jhead *jh, unsigned jwide)
 
 int LibRaw::lossless_dng_tiled_load_raw()
 {
-  // Same tile walk as lossless_dng_load_raw(): row-major tiles, one 32-bit
-  // offset per tile read from data_offset.
-  if (!tile_width || !tile_length || tile_width >= INT_MAX ||
-      tile_length >= INT_MAX || tile_width > raw_width)
-    return 0;
   if (tiff_samples < 1 || tiff_samples > 4 || tiff_samples == 2)
     return 0;
   if (raw_image ? tiff_samples != 1 : !image)
+    return 0;
+  return ljpeg_tiles_parallel_load_raw(0);
+}
+
+int LibRaw::sony_ljpeg_tiled_load_raw()
+{
+  // sony_ljpeg_load_raw() writes 2x2 CFA blocks into raw_image, without a
+  // tone curve. A raw image smaller than one block gets no output at all.
+  if (!raw_image || dng_version || raw_width < 2 || raw_height < 2)
+    return 0;
+  return ljpeg_tiles_parallel_load_raw(1);
+}
+
+int LibRaw::ljpeg_tiles_parallel_load_raw(int sony_2x2)
+{
+  // Same tile walk as lossless_dng_load_raw() and sony_ljpeg_load_raw():
+  // row-major tiles, one 32-bit offset per tile read from the current
+  // position (data_offset).
+  if (!tile_width || !tile_length || tile_width >= INT_MAX ||
+      tile_length >= INT_MAX || tile_width > raw_width)
     return 0;
   const INT64 tiles_across = (INT64(raw_width) + tile_width - 1) / tile_width;
   const INT64 tiles_down = (INT64(raw_height) + tile_length - 1) / tile_length;
@@ -842,7 +936,7 @@ int LibRaw::lossless_dng_tiled_load_raw()
 
   const INT64 table_pos = ftell(ifp);
   const INT64 file_size = ifp->size();
-  bool decoded = false;
+  bool decoded = false, output_touched = false;
   try
   {
     std::vector<INT64> offsets(static_cast<size_t>(count));
@@ -882,8 +976,9 @@ int LibRaw::lossless_dng_tiled_load_raw()
           s.col0 = unsigned((t % tiles_across) * tile_width);
         }
 
+        // sony_ljpeg_load_raw() copies the JPEG samples as they are.
         bool identity_curve = true;
-        for (int i = 0; i < 0x10000 && identity_curve; i++)
+        for (int i = 0; i < 0x10000 && identity_curve && !sony_2x2; i++)
           identity_curve = curve[i] == i;
 
         libraw_ljpeg_parallel::TileLayout L;
@@ -892,8 +987,10 @@ int LibRaw::lossless_dng_tiled_load_raw()
         L.tile_w = tile_width;
         L.tile_h = tile_length;
         L.samples_per_pixel_are_clrs = filters || colors == 1;
-        L.samples = tiff_samples;
+        L.samples = sony_2x2 ? 1 : tiff_samples;
         L.short_diff16 = !dng_version || dng_version >= 0x1010000;
+        L.dng = dng_version != 0;
+        L.sony_2x2 = sony_2x2 != 0;
         L.tone_curve = identity_curve ? nullptr : curve;
         L.cfa_out = raw_image;
         L.image4 = raw_image ? nullptr : image;
@@ -901,6 +998,7 @@ int LibRaw::lossless_dng_tiled_load_raw()
         L.threads = omp_get_max_threads() > 1 ? omp_get_max_threads() : 1;
 #endif
         checkCancel();
+        output_touched = true;
         decoded = libraw_ljpeg_parallel::decode_tiles(L, spans.data(), int(count));
       }
     }
@@ -910,6 +1008,22 @@ int LibRaw::lossless_dng_tiled_load_raw()
     decoded = false;
   }
   if (!decoded)
+  {
+    // Tiles that did decode are already written. Clear them, so the serial
+    // decoder starts from a clean image: the pixels it does not write (after
+    // a bad tile header, at odd image edges) must not keep fast-path data.
+    if (output_touched)
+    {
+      const size_t pixels = size_t(raw_width) * raw_height;
+      if (raw_image)
+        memset(raw_image, 0, pixels * sizeof(raw_image[0]));
+      else
+        for (size_t i = 0; i < pixels; i++)
+          for (int c = 0; c < tiff_samples; c++)
+            image[i][c] = 0;
+    }
     fseek(ifp, table_pos, SEEK_SET);
+  }
   return decoded;
 }
+

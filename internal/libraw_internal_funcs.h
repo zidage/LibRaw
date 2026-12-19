@@ -171,6 +171,7 @@ it under the terms of the one of two licenses as you choose:
 	void        lossless_dng_load_raw();
 	int         lossless_dng_single_scan_load_raw(struct jhead *jh, unsigned jwide);
 	int         lossless_dng_tiled_load_raw();
+	int         ljpeg_tiles_parallel_load_raw(int sony_2x2);
 	void        deflate_dng_load_raw();
 	void        packed_dng_load_raw();
     void        packed_tiled_dng_load_raw();
@@ -287,6 +288,7 @@ it under the terms of the one of two licenses as you choose:
 	void        sony_arw6_load_raw();
 	void        sony_arq_load_raw();
 	void        sony_ljpeg_load_raw();
+	int         sony_ljpeg_tiled_load_raw();
 	void        sony_ycbcr_load_raw();
 	void        samsung_load_raw();
 	void        samsung2_load_raw();

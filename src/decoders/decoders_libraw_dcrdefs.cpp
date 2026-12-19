@@ -81,6 +81,11 @@ void LibRaw::sony_ljpeg_load_raw()
   INT64 save;
   struct jhead jh;
 
+  // Tiles are independent JPEG streams: decode them in parallel
+  // (src/decoders/ljpeg_parallel.cpp), or fall back to the loop below.
+  if (tile_length < INT_MAX && sony_ljpeg_tiled_load_raw())
+    return;
+
   while (trow < raw_height)
   {
     checkCancel();
